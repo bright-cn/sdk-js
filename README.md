@@ -44,9 +44,8 @@ await client.close();
 
 - **网页爬虫**：借助反机器人检测绕过和代理支持抓取任意网站
 - **搜索引擎结果**：支持批量执行 Google、Bing 和 Yandex 搜索
+- **Bright Search**：直接搜索公司、人员和电商索引
 - **平台爬虫工具**：从 LinkedIn、Amazon、Instagram、TikTok、YouTube、Reddit 等平台采集结构化数据
-- **爬虫 API**：爬取任意一个或多个 URL，并获取按页面打包的所有输出格式（Markdown、HTML、文本）
-- **发现 API**：由 AI 驱动的网络搜索，提供基于意图的相关性排序
 - **爬虫工作室**：触发并获取由 Bright Data 爬虫工作室中自定义抓取工具生成的结果
 - **浏览器 API**：用于将 Playwright、Puppeteer 或 Selenium 连接到 Bright Data 云浏览器的 CDP WebSocket URL
 - **数据集**：访问覆盖数十个平台的 126 个预构建数据集，支持查询和下载
@@ -119,6 +118,74 @@ const results = await client.search.google('pizza', {
 ```
 > <strong>注意：</strong>如果未指定 `country`，请求将通过任意代理位置出口，因此结果的地理位置可能会落在非预期国家/地区。需要一致的本地化结果时，请始终传入 `country`。
 
+### Bright Search
+
+通过同一客户端搜索已编入索引的公司、人员和产品记录：
+
+分组方式与 Python SDK 一致：`search.business.companies()`、`search.business.people()` 和 `search.ecommerce.products()`。JavaScript 使用选项对象作为第二个参数。
+
+```typescript
+const companies = await client.search.business.companies(
+    'US software companies with 50 to 500 employees',
+    { mode: 'instant', view: 'summary', limit: 10 },
+);
+
+const people = await client.search.business.people('Software engineers in Germany', {
+    mode: 'smart',
+    view: { fields: ['name', 'current_title'] },
+    limit: 5,
+    timeout: 30_000, // Local request timeout in milliseconds; not sent in the body
+});
+
+const products = await client.search.ecommerce.products(
+    { and: [{ equals: { retailer: 'Argos' } }, { equals: { sku: '4326522' } }] },
+    { mode: 'ludicrous', view: 'full' },
+);
+
+console.log(companies.reqId, companies.meta.coverage_percent);
+for (const document of companies.documents) {
+    console.log(document.bright_id, document.data.name); // Projected fields can be absent
+}
+```
+
+| `client.search` 下的方法 | 模式和查询 | 默认数据源 |
+| --- | --- | --- |
+| `business.companies`, `business.people` | `ludicrous`：原生 JSON 对象；`instant`/`smart`：字符串 | `linkedin_company`, `linkedin_people` |
+| `ecommerce.products` | `ludicrous`：原生 JSON 对象 | `retail_products_live` |
+
+模式为必填项。服务器文档规定自然语言查询不得超过 200 个字符；SDK 会转发原始字符串，不会猜测其 Unicode 计数规则。字段名、运算符和数据源字符串由 API 解析。原生 JSON 会被保留；循环引用、非有限数、类实例以及其他会被 JSON 静默更改或丢弃的值，会在发送请求前被拒绝。
+
+省略 `source` 和 `view` 将继续使用服务器默认值，包括 `id_only` 视图。公司/人员支持 `summary`、`full`、`id_only` 以及自定义 `{ fields: [...] }` 视图。默认电商数据源支持 `full`、`id_only` 和自定义字段，但不支持 `summary`。
+
+每次调用都会返回一个 `BrightSearchPage`。其 `raw` 正文会保留未知字段、稀疏数据、null 值以及服务器的文档顺序。`reqId`、`source`、`meta`、`documents` 和 `explain` 会读取该正文；`toJSON()` 返回同一封装对象的引用。对 `raw` 的修改会反映在这些访问器中。选定的 `responseHeaders` 独立存在，不会添加到序列化后的页面 JSON 中。`meta.matched` 是已覆盖的数量，通常为下限；应结合 `coverage_percent` 解读，不应将其视为有保证的总数。部分覆盖并不能证明已搜索所有匹配记录。
+
+分页默认值为 `offset: 0`、`limit: 10`。Ludicrous 允许最大限制数为 100，最大偏移量为 1000。Instant 允许最大限制数为 100；Smart 允许最大限制数为 10。根据当前的[分页约定](https://docs.brightdata.com/products/business-search/pagination)，Instant 和 Smart 均要求提供 `offset + limit <= 100`。如需另一页，请使用新的偏移量显式发起请求。每次调用都会针对不断变化的索引执行一次全新搜索。空查询和零限制数会被转发给服务器进行验证。`ecommerce.products()` 方法会向 `/search/ecommerce` 发送请求。
+
+Bright Search 每次调用只进行一次 HTTP 尝试，不执行重定向、自动重试、分页、轮询或区域创建。共享客户端仍负责凭据、速率限制和连接；可使用 `await client.close()` 将其关闭。恢复操作由调用方控制：超时并不能确定任务是否已执行。必须提供可正常工作的 Undici dispatcher；使用占位 dispatcher 的运行时（包括受影响的 Bun 版本）会在发送请求前拒绝这些调用。
+
+对于拥有诊断访问权限的账户，`debug` 只会显式转发 `explain`、`benchmark`、`trace` 和 `__overrides__`。例如，`debug: { explain: true }` 会请求诊断输出。省略的控制项不会出现；显式的 false、零和 null 值会被保留。调试控制项需要账户权限，其内部配置并非稳定的 SDK 模式。
+
+失败会使用现有的 SDK 错误系列。HTTP 400 会产生 `ValidationError`，401/403 会产生 `AuthenticationError`，其他 HTTP 失败会产生 `APIError`。可用的响应详情位于 `error.context`：
+
+```typescript
+import { BRDError } from '@brightdata/sdk';
+
+try {
+    await client.search.business.companies('US software companies', { mode: 'instant' });
+} catch (error) {
+    if (error instanceof BRDError && error.context) {
+        console.error(error.context.statusCode, error.context.reqId);
+        console.error(error.context.responseHeaders['retry-after']); // Raw header value
+        // Full valid error data: context.responseText and context.responseJson
+    }
+    throw error;
+}
+```
+
+即使错误正文无法读取，已知的 HTTP 状态和选定响应头仍会保留。仅当有效的 UTF-8 JSON 中存在请求标识时，才会公开该标识。成功响应正文读取失败时使用 `NetworkError`，超时时则使用 `NetworkTimeoutError`。收到响应前发生的失败不会虚构 HTTP 上下文。`BrightSearchPage`、`BrightSearchService`、`BusinessSearchService`、`EcommerceSearchService` 以及 `BrightSearch*` 请求/响应类型均从 `@brightdata/sdk` 和 `@brightdata/sdk/search` 导出。
+
+请参阅 [TypeScript 示例](examples/bright-search.ts)。运行该示例会使用你配置的凭据执行一次真实搜索；离线测试不会运行它。实际可用的类别、数据源和诊断访问权限取决于已部署的 API 和账户。
+
 ### 平台爬虫工具
 
 从热门平台采集结构化数据。每个平台均支持同步采集（`collect*`）和异步编排抓取（触发、轮询、下载）。
@@ -174,74 +241,6 @@ console.log(result.rowCount);
 ```
 
 **可用平台：**`linkedin`、`amazon`、`instagram`、`tiktok`、`youtube`、`reddit`、`facebook`、`pinterest`、`chatGPT`、`digikey`、`perplexity`
-
-### 爬虫 API
-
-爬取一个或多个 URL，并获取按页面打包的所有输出格式（Markdown、HTML、文本）。
-
-```javascript
-// Sync — single round-trip
-const result = await client.crawler.crawl('https://example.com');
-console.log(result.data[0].markdown);
-
-// Batch
-const result = await client.crawler.crawl([
-    'https://example.com',
-    'https://example.com/about',
-]);
-console.log(`${result.pageCount} pages`);
-
-// Async — trigger, poll, download
-const job = await client.crawler.trigger('https://example.com');
-const status = await client.crawler.status(job.snapshotId);
-const result = await client.crawler.download(job.snapshotId);
-```
-
-### 发现 API
-
-由 AI 驱动的网络搜索，提供基于意图的相关性排序。
-
-`discover()` 解析为一个 `DiscoverResult` 包装器（而非裸数组）。项目位于 `result.data`（或其别名 `result.results`）中，且结果可迭代。失败时，`result.success` 为 `false`，`result.error` 包含失败原因，而 `result.data` / `result.results` 保持为空数组，因此迭代永远不会抛出异常。
-
-```javascript
-// Basic search
-const result = await client.discover('artificial intelligence trends 2026');
-
-if (!result.success) {
-    console.error('discover failed:', result.error);
-} else {
-    console.log(result.results); // [{ link, title, description, relevance_score }, ...]
-    for (const item of result) {
-        console.log(`[${item.relevance_score}] ${item.title}`);
-    }
-}
-
-// With intent for semantic ranking
-const result = await client.discover('Tesla battery technology', {
-    intent: 'recent breakthroughs in EV battery chemistry',
-});
-
-// With filtering and localization
-const result = await client.discover('sustainable fashion brands', {
-    intent: 'eco-friendly clothing companies',
-    filterKeywords: ['sustainability', 'eco-friendly', 'organic'],
-    country: 'us',
-    numResults: 10,
-});
-
-// Include full page content
-const result = await client.discover('python asyncio tutorial', {
-    includeContent: true,
-    numResults: 3,
-});
-
-// Manual trigger/poll/fetch
-const job = await client.discoverTrigger('market research SaaS', {
-    intent: 'competitor pricing strategies',
-});
-await job.wait({ timeout: 60_000 });
-const data = await job.fetch();
-```
 
 ### 爬虫工作室
 
